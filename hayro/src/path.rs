@@ -14,7 +14,7 @@ impl Renderer<'_> {
         let mut line_width = stroke_props.line_width.max(0.01 / min_factor);
         let transformed_width = line_width * min_factor;
 
-        if transformed_width < threshold && !self.inside_pattern && !self.in_type3_glyph {
+        if transformed_width < threshold && !self.inside_pattern {
             line_width /= transformed_width;
             line_width *= threshold;
         }
@@ -30,13 +30,14 @@ impl Renderer<'_> {
             join => join,
         };
 
-        let dash_period: f32 = stroke_props.dash_array.iter().map(|n| n.abs()).sum();
+        let dash_period: f32 = stroke_props.dash_array.iter().sum();
         let dash_pattern = if dash_period * min_factor >= MIN_DASH_PERIOD {
             stroke_props.dash_array.iter().map(|n| *n as f64).collect()
         } else {
             kurbo::Dashes::new()
         };
 
+        // TODO: Degenerate subpaths shouldn't be painted with square caps (ISO 32000-2 8.5.3.2).
         let stroke = kurbo::Stroke {
             width: line_width as f64,
             join,
@@ -111,10 +112,6 @@ impl Renderer<'_> {
             DrawMode::Stroke(s) => {
                 Self::stroke_path(self, path, props, s, false);
             }
-            DrawMode::FillAndStroke(f, s) => {
-                Self::fill_path(self, path, props.clone(), *f);
-                Self::stroke_path(self, path, props, s, false);
-            }
             DrawMode::Invisible => {}
         }
     }
@@ -145,17 +142,12 @@ impl Renderer<'_> {
                 let path = rect.to_path(0.1);
                 Self::stroke_path(self, &path, props, s, false);
             }
-            DrawMode::FillAndStroke(fill_rule, stroke_props) => {
-                self.draw_rect(rect, props.clone(), &DrawMode::Fill(*fill_rule));
-                let path = rect.to_path(0.1);
-                Self::stroke_path(self, &path, props, stroke_props, false);
-            }
             DrawMode::Invisible => {}
         }
     }
 }
 
-pub(crate) fn max_factor(transform: &Affine) -> f32 {
+fn max_factor(transform: &Affine) -> f32 {
     let scale_skew_transform = {
         let c = transform.as_coeffs();
         Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0])

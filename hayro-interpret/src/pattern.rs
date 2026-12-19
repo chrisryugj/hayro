@@ -5,7 +5,7 @@ use crate::color::{Color, ColorSpace};
 use crate::context::{Context, InterpreterCache};
 use crate::device::Device;
 use crate::font::GlyphRun;
-use crate::interpret::state::{ActiveTransferFunction, State};
+use crate::interpret::state::{ActiveTransferFunction, PaintState, State};
 use crate::shading::Shading;
 use crate::util::{Float32Ext, RectExt, hash128};
 use crate::x_object::soft_mask::SoftMask;
@@ -34,15 +34,19 @@ pub enum Pattern<'a> {
 }
 
 impl<'a> Pattern<'a> {
-    pub(crate) fn new(object: Object<'a>, ctx: &Context<'a>) -> Option<Self> {
+    pub(crate) fn new(
+        object: Object<'a>,
+        ctx: &Context<'a>,
+        paint: &PaintState<'a>,
+    ) -> Option<Self> {
         match object {
             Object::Dict(dict) => Some(Self::Shading(ShadingPattern::new(
                 &dict,
                 &ctx.interpreter_cache.object_cache,
             )?)),
-            Object::Stream(stream) => {
-                Some(Self::Tiling(Box::new(TilingPattern::new(stream, ctx)?)))
-            }
+            Object::Stream(stream) => Some(Self::Tiling(Box::new(TilingPattern::new(
+                stream, ctx, paint,
+            )?))),
             _ => None,
         }
     }
@@ -95,7 +99,7 @@ pub struct ShadingPattern {
 }
 
 impl ShadingPattern {
-    pub(crate) fn new(dict: &Dict<'_>, cache: &Cache) -> Option<Self> {
+    fn new(dict: &Dict<'_>, cache: &Cache) -> Option<Self> {
         let shading = dict.get::<Object<'_>>(SHADING).and_then(|o| {
             let (dict, stream) = dict_or_stream(&o)?;
 
@@ -140,9 +144,7 @@ pub struct TilingPattern<'a> {
     /// An additional opacity to apply to the pattern cell as a whole.
     pub opacity: f32,
     stream: Stream<'a>,
-    is_color: bool,
-    pub(crate) stroke_paint: Color,
-    pub(crate) non_stroking_paint: Color,
+    stencil_color: Option<Color>,
     resources: Resources<'a>,
     pub(crate) cache: InterpreterCache<'a>,
     pub(crate) settings: InterpreterSettings,
@@ -150,73 +152,13 @@ pub struct TilingPattern<'a> {
     nesting_depth: u32,
 }
 
-impl Debug for TilingPattern<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TilingPattern")
-    }
-}
-
 impl<'a> TilingPattern<'a> {
-    pub(crate) fn new(stream: Stream<'a>, ctx: &Context<'a>) -> Option<Self> {
-        let cache_key = stream.cache_key();
-        let dict = stream.dict();
-
-        let bbox = dict.get::<hayro_syntax::object::Rect>(BBOX)?.to_kurbo();
-        let x_step = dict.get::<f32>(X_STEP)?;
-        let y_step = dict.get::<f32>(Y_STEP)?;
-
-        if x_step.is_nearly_zero() || y_step.is_nearly_zero() || bbox.is_zero_area() {
+    /// Interpret the contents of the pattern into the given device.
+    pub fn interpret(&self, device: &mut impl Device<'a>, initial_transform: Affine) -> Option<()> {
+        if self.nesting_depth > crate::context::MAX_NESTED_INTERPRETATION_DEPTH {
             return None;
         }
 
-        let is_color = dict.get::<u8>(PAINT_TYPE)? == 1;
-        let matrix = dict
-            .get::<[f64; 6]>(MATRIX)
-            .map(Affine::new)
-            .unwrap_or_default();
-
-        let fill = ctx.fill_paint();
-        let fill_cs = fill
-            .color_space
-            .pattern_cs()
-            .unwrap_or(ColorSpace::device_gray());
-        let non_stroking_paint = Color::new(fill_cs, fill.color.clone(), 1.0);
-
-        let stroke = ctx.stroke_paint();
-        let stroke_cs = stroke
-            .color_space
-            .pattern_cs()
-            .unwrap_or(ColorSpace::device_gray());
-        let stroke_paint = Color::new(stroke_cs, stroke.color.clone(), 1.0);
-        let nesting_depth = ctx.nesting_depth() + 1;
-        let resources = Resources::new(dict.get(RESOURCES).unwrap_or_default());
-
-        Some(Self {
-            cache_key,
-            bbox,
-            x_step,
-            y_step,
-            matrix,
-            opacity: 1.0,
-            is_color,
-            stream,
-            stroke_paint,
-            non_stroking_paint,
-            settings: ctx.settings.clone(),
-            resources,
-            cache: ctx.interpreter_cache.clone(),
-            xref: ctx.xref,
-            nesting_depth,
-        })
-    }
-
-    /// Interpret the contents of the pattern into the given device.
-    pub fn interpret(
-        &self,
-        device: &mut impl Device<'a>,
-        initial_transform: Affine,
-        is_stroke: bool,
-    ) -> Option<()> {
         let state = State::new(initial_transform);
 
         let mut context = Context::new_with(
@@ -238,39 +180,79 @@ impl<'a> TilingPattern<'a> {
         };
         device.push_clip_path(&clip_path);
 
-        if self.is_color {
-            interpret(iter, &self.resources, &mut context, device);
-        } else {
-            let paint = if !is_stroke {
-                Paint::Color(self.non_stroking_paint.clone())
-            } else {
-                Paint::Color(self.stroke_paint.clone())
-            };
-
-            let mut device = StencilPatternDevice::new(device, paint.clone());
+        if let Some(color) = &self.stencil_color {
+            let paint = Paint::Color(color.clone());
+            let mut device = StencilPatternDevice::new(device, paint);
             interpret(iter, &self.resources, &mut context, &mut device);
+        } else {
+            interpret(iter, &self.resources, &mut context, device);
         }
 
         device.pop_clip();
 
         Some(())
     }
+
+    fn new(stream: Stream<'a>, ctx: &Context<'a>, paint: &PaintState<'a>) -> Option<Self> {
+        let cache_key = stream.cache_key();
+        let dict = stream.dict();
+
+        let bbox = dict.get::<hayro_syntax::object::Rect>(BBOX)?.to_kurbo();
+        let x_step = dict.get::<f32>(X_STEP)?;
+        let y_step = dict.get::<f32>(Y_STEP)?;
+
+        if x_step.is_nearly_zero() || y_step.is_nearly_zero() || bbox.is_zero_area() {
+            return None;
+        }
+
+        let is_color = dict.get::<u8>(PAINT_TYPE)? == 1;
+        let matrix = dict
+            .get::<[f64; 6]>(MATRIX)
+            .map(Affine::new)
+            .unwrap_or_default();
+
+        let stencil_color = (!is_color).then(|| {
+            let cs = paint
+                .color_space
+                .pattern_cs()
+                .unwrap_or_else(ColorSpace::device_gray);
+            Color::new(cs, paint.color.clone(), 1.0)
+        });
+        let nesting_depth = ctx.nesting_depth().saturating_add(1);
+        let resources = Resources::new(dict.get(RESOURCES).unwrap_or_default());
+
+        Some(Self {
+            cache_key,
+            bbox,
+            x_step,
+            y_step,
+            matrix,
+            opacity: 1.0,
+            stencil_color,
+            stream,
+            settings: ctx.settings.clone(),
+            resources,
+            cache: ctx.interpreter_cache.clone(),
+            xref: ctx.xref,
+            nesting_depth,
+        })
+    }
+}
+
+impl Debug for TilingPattern<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TilingPattern")
+    }
 }
 
 impl CacheKey for TilingPattern<'_> {
     fn cache_key(&self) -> u128 {
-        let colors = (!self.is_color).then(|| {
-            (
-                self.non_stroking_paint.to_rgba().to_rgba8(),
-                self.stroke_paint.to_rgba().to_rgba8(),
-            )
-        });
-
+        let color = self.stencil_color.as_ref().map(|c| c.to_rgba().to_rgba8());
         hash128(&(
             self.cache_key,
             self.matrix.cache_key(),
             self.opacity.to_bits(),
-            colors,
+            color,
         ))
     }
 }
@@ -281,7 +263,7 @@ struct StencilPatternDevice<'a, 'b, T: Device<'a>> {
 }
 
 impl<'a, 'b, T: Device<'a>> StencilPatternDevice<'a, 'b, T> {
-    pub(crate) fn new(device: &'b mut T, paint: Paint<'a>) -> Self {
+    fn new(device: &'b mut T, paint: Paint<'a>) -> Self {
         Self {
             inner: device,
             paint,
@@ -319,6 +301,10 @@ impl<'a, T: Device<'a>> Device<'a> for StencilPatternDevice<'a, '_, T> {
         props: DrawProps<'a>,
         draw_mode: &DrawMode,
     ) {
+        let props = DrawProps {
+            paint: self.paint.clone(),
+            ..props
+        };
         self.inner.draw_glyph_run(glyph_run, props, draw_mode);
     }
 

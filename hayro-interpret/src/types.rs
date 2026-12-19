@@ -46,6 +46,11 @@ impl<'a, 'b> StencilImage<'a, 'b> {
         self.image_xobject.stream()
     }
 
+    /// Return the paint used to fill this stencil.
+    pub fn paint(&self) -> &Paint<'a> {
+        &self.paint
+    }
+
     // Hidden: clients should use the dimensions of the decoded data.
     #[doc(hidden)]
     pub fn width(&self) -> u32 {
@@ -265,8 +270,6 @@ pub enum DrawMode {
     Fill(FillRule),
     /// Draw using a stroke.
     Stroke(StrokeProps),
-    /// Draw using both fill and stroke.
-    FillAndStroke(FillRule, StrokeProps),
     /// Invisible text (for text extraction but not visual rendering).
     Invisible,
 }

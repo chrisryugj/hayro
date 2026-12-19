@@ -20,6 +20,7 @@ use crate::generated::{
     glyph_names, mac_expert, mac_os_roman, mac_roman, standard, tex_glyph_names, win_ansi,
     zapf_dings,
 };
+use crate::standard_font::style_from_name_and_descriptor;
 use crate::true_type::TrueTypeFont;
 use crate::type1::Type1Font;
 use crate::util::{CacheKey, hash128};
@@ -30,7 +31,7 @@ use hayro_syntax::object::dict::keys::SUBTYPE;
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Dict, Stream};
 use kurbo::{BezPath, Vec2};
-use outline::OutlineFont;
+use outline::{OutlineFont, OutlineSource};
 use program::FontProgram;
 use rustc_hash::FxHashMap;
 use skrifa::ScalerFont;
@@ -57,167 +58,6 @@ pub use kurbo;
 pub use outline::OutlineFontData;
 pub use standard_font::StandardFont;
 pub use type3::{Type3Font, Type3Glyph};
-
-/// A callback that resolves a font query to font data and its index in a collection.
-pub type FontResolverFn = Arc<dyn Fn(&FontQuery) -> Option<(FontData, u32)> + Send + Sync>;
-/// A callback function for resolving cmap names to their files.
-pub type CMapResolverFn = Arc<dyn Fn(CMapName<'_>) -> Option<&'static [u8]> + Send + Sync>;
-
-/// A container for the bytes of a font file.
-pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
-
-/// The units per em that all outlines and metrics are scaled to.
-pub const UNITS_PER_EM: f32 = 1000.0;
-
-/// The ID of a glyph in a font.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GlyphId(u32);
-
-impl GlyphId {
-    /// The ID of the `.notdef` glyph.
-    pub const NOTDEF: Self = Self(0);
-
-    /// Create a new glyph ID.
-    pub const fn new(id: u32) -> Self {
-        Self(id)
-    }
-
-    /// Return the ID as a number.
-    pub const fn to_u32(self) -> u32 {
-        self.0
-    }
-
-    pub(crate) fn to_skrifa(self) -> skrifa::GlyphId {
-        skrifa::GlyphId::new(self.0)
-    }
-
-    pub(crate) fn from_skrifa(glyph: skrifa::GlyphId) -> Self {
-        Self(glyph.to_u32())
-    }
-}
-
-/// A PDF font.
-#[derive(Clone, Debug)]
-pub struct Font<'a>(FontType<'a>);
-
-impl<'a> Font<'a> {
-    /// Map a character code to a glyph.
-    pub fn map_code(&self, code: u32) -> GlyphId {
-        match &self.0 {
-            FontType::Type1(f) => {
-                debug_assert!(code <= u8::MAX as u32);
-
-                f.map_code(code as u8)
-            }
-            FontType::TrueType(t) => {
-                debug_assert!(code <= u8::MAX as u32);
-
-                t.map_code(code as u8)
-            }
-            FontType::Type0(t) => t.map_code(code),
-            FontType::Type3(t) => {
-                debug_assert!(code <= u8::MAX as u32);
-
-                t.map_code(code as u8)
-            }
-        }
-    }
-
-    /// Return the glyph that a glyph ID refers to.
-    pub fn glyph(&self, glyph: GlyphId, char_code: u32) -> FontGlyph<'a> {
-        let font = match &self.0 {
-            FontType::Type1(t) => OutlineFont::Type1(t.clone()),
-            FontType::TrueType(t) => OutlineFont::TrueType(t.clone()),
-            FontType::Type0(t) => OutlineFont::Type0(t.clone()),
-            FontType::Type3(t) => {
-                return FontGlyph::Type3(Type3Glyph::new(t.clone(), glyph, char_code));
-            }
-        };
-
-        FontGlyph::Outline(OutlineGlyph::new(font, glyph, char_code))
-    }
-
-    /// Return the horizontal scale factor that fits a glyph to its expected width.
-    pub fn glyph_stretch(&self, glyph: GlyphId, code: u32) -> f64 {
-        match &self.0 {
-            FontType::Type1(t) => t.glyph_stretch(glyph, code as u8),
-            FontType::TrueType(t) => t.glyph_stretch(glyph, code as u8),
-            FontType::Type0(t) => t.glyph_stretch(glyph, code),
-            FontType::Type3(_) => 1.0,
-        }
-    }
-
-    /// Return the advance of a character code.
-    pub fn code_advance(&self, code: u32) -> Vec2 {
-        match &self.0 {
-            FontType::Type1(t) => {
-                debug_assert!(code <= u8::MAX as u32);
-
-                Vec2::new(t.glyph_width(code as u8).unwrap_or(0.0) as f64, 0.0)
-            }
-            FontType::TrueType(t) => {
-                debug_assert!(code <= u8::MAX as u32);
-
-                Vec2::new(t.glyph_width(code as u8) as f64, 0.0)
-            }
-            FontType::Type0(t) => t.code_advance(code),
-            FontType::Type3(t) => {
-                debug_assert!(code <= u8::MAX as u32);
-
-                Vec2::new(t.glyph_width(code) as f64, 0.0)
-            }
-        }
-    }
-
-    /// Return the displacement of the glyph origin of a character code.
-    pub fn origin_displacement(&self, code: u32) -> Vec2 {
-        match &self.0 {
-            FontType::Type1(_) => Vec2::default(),
-            FontType::TrueType(_) => Vec2::default(),
-            FontType::Type0(t) => t.origin_displacement(code),
-            FontType::Type3(_) => Vec2::default(),
-        }
-    }
-
-    /// Read the next character code from a string, returning the code and its length.
-    pub fn read_code(&self, bytes: &[u8], offset: usize) -> (u32, usize) {
-        match &self.0 {
-            FontType::Type1(_) => (bytes[offset] as u32, 1),
-            FontType::TrueType(_) => (bytes[offset] as u32, 1),
-            FontType::Type0(t) => t.read_code(bytes, offset),
-            FontType::Type3(_) => (bytes[offset] as u32, 1),
-        }
-    }
-
-    /// Whether the font is written horizontally.
-    pub fn is_horizontal(&self) -> bool {
-        match &self.0 {
-            FontType::Type1(_) => true,
-            FontType::TrueType(_) => true,
-            FontType::Type0(t) => t.is_horizontal(),
-            FontType::Type3(_) => true,
-        }
-    }
-
-    fn new(dict: &Dict<'a>, loader: &FontLoader<'_>) -> Option<Self> {
-        let f_type = match dict.get::<Name<'_>>(SUBTYPE)?.deref() {
-            TYPE1 | MM_TYPE1 => FontType::Type1(Rc::new(Type1Font::new(dict, loader)?)),
-            // PDFBOX-5463: PDF viewers seem to accept OpenType as well.
-            TRUE_TYPE | OPEN_TYPE => FontType::TrueType(Rc::new(TrueTypeFont::new(dict, loader)?)),
-            TYPE0 => FontType::Type0(Rc::new(Type0Font::new(dict, loader)?)),
-            TYPE3 => FontType::Type3(Rc::new(Type3Font::new(dict, loader.cmap_resolver)?)),
-            _ => return None,
-        };
-
-        Some(Self(f_type))
-    }
-
-    fn new_standard(standard_font: StandardFont, loader: &ProgramLoader<'_>) -> Option<Self> {
-        let font = Type1Font::new_standard(standard_font, loader)?;
-
-        Some(Self(FontType::Type1(Rc::new(font))))
-    }
-}
 
 /// A cache for the fonts of a document and their font programs.
 #[derive(Clone, Default)]
@@ -269,32 +109,102 @@ impl<'a> FontCache<'a> {
     }
 }
 
-/// A cache for hinting font programs.
-#[derive(Clone, Default)]
-pub struct HintingCache(Rc<RefCell<HintedScalers>>);
+/// A PDF font.
+#[derive(Clone, Debug)]
+pub struct Font<'a>(FontType<'a>);
 
-impl HintingCache {
-    /// Create a new, empty cache.
-    pub fn new() -> Self {
-        Self::default()
+impl<'a> Font<'a> {
+    /// Map a character code to a glyph.
+    pub fn map_code(&self, code: CharCode) -> GlyphId {
+        match &self.0 {
+            FontType::Type1(f) => f.map_code(code.as_u8()),
+            FontType::TrueType(t) => t.map_code(code.as_u8()),
+            FontType::Type0(t) => t.map_code(code),
+            FontType::Type3(t) => t.map_code(code.as_u8()),
+        }
     }
 
-    pub(crate) fn get_or_insert_with(
-        &self,
-        program: u128,
-        ppem: f32,
-        f: impl FnOnce() -> Option<ScalerFont>,
-    ) -> Option<Rc<ScalerFont>> {
-        let key = (program, ppem.to_bits());
+    /// Return the glyph that a glyph ID refers to.
+    pub fn glyph(&self, glyph: GlyphId, char_code: CharCode) -> FontGlyph<'a> {
+        let font = match &self.0 {
+            FontType::Type1(t) => OutlineFont::Type1(t.clone()),
+            FontType::TrueType(t) => OutlineFont::TrueType(t.clone()),
+            FontType::Type0(t) => OutlineFont::Type0(t.clone()),
+            FontType::Type3(t) => {
+                return FontGlyph::Type3(Type3Glyph::new(t.clone(), glyph, char_code.value));
+            }
+        };
 
-        if let Some(scaler) = self.0.borrow().get(&key) {
-            return scaler.clone();
+        FontGlyph::Outline(OutlineGlyph::new(font, glyph, char_code))
+    }
+
+    /// Return the horizontal scale factor that fits a glyph to its expected width.
+    pub fn glyph_stretch(&self, glyph: GlyphId, code: CharCode) -> f64 {
+        match &self.0 {
+            FontType::Type1(t) => t.glyph_stretch(glyph, code.as_u8()),
+            FontType::TrueType(t) => t.glyph_stretch(glyph, code.as_u8()),
+            FontType::Type0(t) => t.glyph_stretch(glyph, code),
+            FontType::Type3(_) => 1.0,
         }
+    }
 
-        let scaler = f().map(Rc::new);
-        self.0.borrow_mut().insert(key, scaler.clone());
+    /// Return the advance of a character code.
+    pub fn code_advance(&self, code: CharCode) -> Vec2 {
+        match &self.0 {
+            FontType::Type1(t) => Vec2::new(t.glyph_width(code.as_u8()).unwrap_or(0.0) as f64, 0.0),
+            FontType::TrueType(t) => Vec2::new(t.glyph_width(code.as_u8()) as f64, 0.0),
+            FontType::Type0(t) => t.code_advance(code),
+            FontType::Type3(t) => Vec2::new(t.glyph_width(code.value) as f64, 0.0),
+        }
+    }
 
-        scaler
+    /// Return the displacement of the glyph origin of a character code.
+    pub fn origin_displacement(&self, code: CharCode) -> Vec2 {
+        match &self.0 {
+            FontType::Type1(_) => Vec2::default(),
+            FontType::TrueType(_) => Vec2::default(),
+            FontType::Type0(t) => t.origin_displacement(code),
+            FontType::Type3(_) => Vec2::default(),
+        }
+    }
+
+    /// Read the next character code from a string.
+    pub fn read_code(&self, bytes: &[u8], offset: usize) -> CharCode {
+        match &self.0 {
+            FontType::Type0(t) => t.read_code(bytes, offset),
+            FontType::Type1(_) | FontType::TrueType(_) | FontType::Type3(_) => {
+                CharCode::single_byte(bytes[offset])
+            }
+        }
+    }
+
+    /// Whether the font is written horizontally.
+    pub fn is_horizontal(&self) -> bool {
+        match &self.0 {
+            FontType::Type1(_) => true,
+            FontType::TrueType(_) => true,
+            FontType::Type0(t) => t.is_horizontal(),
+            FontType::Type3(_) => true,
+        }
+    }
+
+    fn new(dict: &Dict<'a>, loader: &FontLoader<'_>) -> Option<Self> {
+        let f_type = match dict.get::<Name<'_>>(SUBTYPE)?.deref() {
+            TYPE1 | MM_TYPE1 => FontType::Type1(Rc::new(Type1Font::new(dict, loader)?)),
+            // PDFBOX-5463: PDF viewers seem to accept OpenType as well.
+            TRUE_TYPE | OPEN_TYPE => FontType::TrueType(Rc::new(TrueTypeFont::new(dict, loader)?)),
+            TYPE0 => FontType::Type0(Rc::new(Type0Font::new(dict, loader)?)),
+            TYPE3 => FontType::Type3(Rc::new(Type3Font::new(dict, loader.cmap_resolver)?)),
+            _ => return None,
+        };
+
+        Some(Self(f_type))
+    }
+
+    fn new_standard(standard_font: StandardFont, loader: &ProgramLoader<'_>) -> Option<Self> {
+        let font = Type1Font::new_standard(standard_font, loader)?;
+
+        Some(Self(FontType::Type1(Rc::new(font))))
     }
 }
 
@@ -311,35 +221,35 @@ pub enum FontGlyph<'a> {
 #[derive(Clone, Debug)]
 pub struct OutlineGlyph {
     id: GlyphId,
-    program: FontProgram,
+    source: OutlineSource,
     hidden: bool,
     font: OutlineFont,
-    char_code: u32,
+    char_code: CharCode,
 }
 
 impl OutlineGlyph {
     /// Return the outline of the glyph, assuming an upem value of 1000.
     pub fn outline(&self) -> BezPath {
-        if self.hidden {
-            BezPath::new()
-        } else {
-            self.program.outline(self.id)
+        match &self.source {
+            OutlineSource::Program(program) if !self.hidden => program.outline(self.id),
+            _ => BezPath::new(),
         }
     }
 
     /// Return the outline of the glyph hinted at `ppem`, or `None` if its font can't be hinted.
     pub fn hinted_outline(&self, ppem: f32, cache: &HintingCache) -> Option<BezPath> {
-        if self.hidden {
-            return Some(BezPath::new());
+        match &self.source {
+            OutlineSource::Program(program) if !self.hidden => {
+                program.hinted_outline(self.id, ppem, cache)
+            }
+            _ => Some(BezPath::new()),
         }
-
-        self.program.hinted_outline(self.id, ppem, cache)
     }
 
     /// Return the identifier of the glyph.
     pub fn identifier(&self) -> GlyphIdentifier {
         GlyphIdentifier {
-            program: self.program.clone(),
+            source: self.source.clone(),
             glyph: (!self.hidden).then_some(self.id),
         }
     }
@@ -361,7 +271,7 @@ impl OutlineGlyph {
 
     /// Get the original character code that selected this glyph.
     pub fn char_code(&self) -> u32 {
-        self.char_code
+        self.char_code.value
     }
 
     /// Get the advance width for this glyph.
@@ -369,10 +279,10 @@ impl OutlineGlyph {
         self.font.glyph_advance_width(self.char_code)
     }
 
-    fn new(font: OutlineFont, id: GlyphId, char_code: u32) -> Self {
+    fn new(font: OutlineFont, id: GlyphId, char_code: CharCode) -> Self {
         Self {
             id,
-            program: font.program(),
+            source: font.source(),
             hidden: id == GlyphId::NOTDEF && font.hides_notdef(),
             font,
             char_code,
@@ -383,7 +293,7 @@ impl OutlineGlyph {
 /// An identifier for the outline of a glyph and the font program it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GlyphIdentifier {
-    program: FontProgram,
+    source: OutlineSource,
     glyph: Option<GlyphId>,
 }
 
@@ -395,7 +305,90 @@ impl GlyphIdentifier {
 
     /// Return a key that identifies the font program of the glyph.
     pub fn font_key(&self) -> u128 {
-        self.program.content_hash()
+        match &self.source {
+            OutlineSource::Program(program) => program.content_hash(),
+            OutlineSource::Standard(font) => hash128(font),
+        }
+    }
+}
+
+/// The ID of a glyph in a font.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GlyphId(u32);
+
+impl GlyphId {
+    /// The ID of the `.notdef` glyph.
+    pub const NOTDEF: Self = Self(0);
+
+    /// Create a new glyph ID.
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// Return the ID as a number.
+    pub const fn to_u32(self) -> u32 {
+        self.0
+    }
+
+    fn to_skrifa(self) -> skrifa::GlyphId {
+        skrifa::GlyphId::new(self.0)
+    }
+
+    fn from_skrifa(glyph: skrifa::GlyphId) -> Self {
+        Self(glyph.to_u32())
+    }
+}
+
+/// A character code read from a string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CharCode {
+    /// The numeric value of the code.
+    pub value: u32,
+    /// The number of bytes the code was read from.
+    pub len: u8,
+}
+
+impl CharCode {
+    pub(crate) fn single_byte(byte: u8) -> Self {
+        Self {
+            value: byte as u32,
+            len: 1,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        debug_assert!(self.value <= u8::MAX as u32);
+
+        self.value as u8
+    }
+}
+
+/// A cache for hinting font programs.
+#[derive(Clone, Default)]
+pub struct HintingCache(Rc<RefCell<HintedScalers>>);
+
+impl HintingCache {
+    /// Create a new, empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_insert_with(
+        &self,
+        program: u128,
+        ppem: f32,
+        f: impl FnOnce() -> Option<ScalerFont>,
+    ) -> Option<Rc<ScalerFont>> {
+        let key = (program, ppem.to_bits());
+
+        if let Some(scaler) = self.0.borrow().get(&key) {
+            return scaler.clone();
+        }
+
+        let scaler = f().map(Rc::new);
+        self.0.borrow_mut().insert(key, scaler.clone());
+
+        scaler
     }
 }
 
@@ -436,52 +429,6 @@ pub struct FallbackFontQuery {
 }
 
 impl FallbackFontQuery {
-    pub(crate) fn new(dict: &Dict<'_>) -> Self {
-        let post_script_name = dict
-            .get::<Name<'_>>(BASE_FONT)
-            .map(|n| strip_subset_prefix(n.as_str()).to_string());
-
-        let mut data = Self {
-            post_script_name,
-            ..Default::default()
-        };
-
-        if let Some(descriptor) = dict.get::<Dict<'_>>(FONT_DESC) {
-            data.font_name = dict
-                .get::<Name<'_>>(FONT_NAME)
-                .map(|n| strip_subset_prefix(n.as_str()).to_string());
-            data.font_family = descriptor
-                .get::<Name<'_>>(FONT_FAMILY)
-                .map(|n| n.as_str().to_string());
-            data.font_stretch = descriptor
-                .get::<Name<'_>>(FONT_STRETCH)
-                .map(|n| FontStretch::from_string(n.as_str()))
-                .unwrap_or(FontStretch::Normal);
-            data.font_weight = descriptor.get::<u32>(FONT_WEIGHT).unwrap_or(400);
-
-            if let Some(flags) = descriptor
-                .get::<u32>(FLAGS)
-                .map(FontFlags::from_bits_truncate)
-            {
-                data.is_serif = flags.contains(FontFlags::SERIF);
-                data.is_italic = flags.contains(FontFlags::ITALIC);
-                data.is_small_cap = flags.contains(FontFlags::SMALL_CAP);
-            }
-        }
-
-        data.is_italic |= data
-            .post_script_name
-            .as_ref()
-            .is_some_and(|s| s.contains("Italic"));
-
-        data.is_bold |= data
-            .post_script_name
-            .as_ref()
-            .is_some_and(|s| s.contains("Bold"));
-
-        data
-    }
-
     /// Return the standard font that best matches the query.
     pub fn pick_standard_font(&self) -> StandardFont {
         if self.is_fixed_pitch {
@@ -505,6 +452,39 @@ impl FallbackFontQuery {
                 (false, true) => StandardFont::TimesItalic,
                 (false, false) => StandardFont::TimesRoman,
             }
+        }
+    }
+
+    fn new(dict: &Dict<'_>, descriptor: &Dict<'_>, widths: impl IntoIterator<Item = f32>) -> Self {
+        let post_script_name = dict
+            .get::<Name<'_>>(BASE_FONT)
+            .map(|n| strip_subset_prefix(n.as_str()).to_string());
+        let flags = descriptor
+            .get::<u32>(FLAGS)
+            .map(FontFlags::from_bits_truncate)
+            .unwrap_or(FontFlags::empty());
+        let (is_bold, is_italic) =
+            style_from_name_and_descriptor(post_script_name.as_deref().unwrap_or(""), descriptor);
+
+        Self {
+            font_name: descriptor
+                .get::<Name<'_>>(FONT_NAME)
+                .map(|n| strip_subset_prefix(n.as_str()).to_string()),
+            font_family: descriptor
+                .get::<Name<'_>>(FONT_FAMILY)
+                .map(|n| n.as_str().to_string()),
+            font_stretch: descriptor
+                .get::<Name<'_>>(FONT_STRETCH)
+                .map(|n| FontStretch::from_string(n.as_str()))
+                .unwrap_or(FontStretch::Normal),
+            font_weight: descriptor.get::<u32>(FONT_WEIGHT).unwrap_or(400),
+            is_fixed_pitch: flags.contains(FontFlags::FIXED_PITCH) && has_uniform_widths(widths),
+            is_serif: flags.contains(FontFlags::SERIF),
+            is_italic: is_italic || flags.contains(FontFlags::ITALIC),
+            is_bold,
+            is_small_cap: flags.contains(FontFlags::SMALL_CAP),
+            post_script_name,
+            ..Default::default()
         }
     }
 }
@@ -566,27 +546,29 @@ impl FontStretch {
     }
 }
 
-#[derive(Default)]
-struct FontCacheInner<'a> {
-    fonts: RefCell<FxHashMap<u128, Option<Font<'a>>>>,
-    programs: ProgramMap,
-}
+/// A callback that resolves a font query to font data and its index in a collection.
+pub type FontResolverFn = Arc<dyn Fn(&FontQuery) -> Option<(FontData, u32)> + Send + Sync>;
+/// A callback function for resolving cmap names to their files.
+pub type CMapResolverFn = Arc<dyn Fn(CMapName<'_>) -> Option<&'static [u8]> + Send + Sync>;
 
-type ProgramMap = RefCell<FxHashMap<u128, Option<FontProgram>>>;
-type HintedScalers = FxHashMap<(u128, u32), Option<Rc<ScalerFont>>>;
+/// A container for the bytes of a font file.
+pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
-pub(crate) struct FontLoader<'l> {
+/// The units per em that all outlines and metrics are scaled to.
+pub const UNITS_PER_EM: f32 = 1000.0;
+
+struct FontLoader<'l> {
     pub(crate) programs: ProgramLoader<'l>,
     pub(crate) cmap_resolver: &'l CMapResolverFn,
 }
 
-pub(crate) struct ProgramLoader<'l> {
+struct ProgramLoader<'l> {
     font_resolver: &'l FontResolverFn,
     cache: &'l ProgramMap,
 }
 
 impl ProgramLoader<'_> {
-    pub(crate) fn load(&self, stream: &Stream<'_>) -> Option<FontProgram> {
+    fn load(&self, stream: &Stream<'_>) -> Option<FontProgram> {
         let key = hash128(&("font program", stream.cache_key()));
 
         self.get_or_insert_with(key, || {
@@ -594,7 +576,7 @@ impl ProgramLoader<'_> {
         })
     }
 
-    pub(crate) fn resolve(&self, query: &FontQuery) -> Option<FontProgram> {
+    fn resolve(&self, query: &FontQuery) -> Option<FontProgram> {
         let key = hash128(&("resolved font program", query));
 
         self.get_or_insert_with(key, || {
@@ -619,12 +601,26 @@ impl ProgramLoader<'_> {
     }
 }
 
-#[derive(Clone, Debug)]
-enum FontType<'a> {
-    Type1(Rc<Type1Font>),
-    TrueType(Rc<TrueTypeFont>),
-    Type0(Rc<Type0Font>),
-    Type3(Rc<Type3Font<'a>>),
+// Some files set the flag on proportional fonts, which their widths contradict.
+fn has_uniform_widths(widths: impl IntoIterator<Item = f32>) -> bool {
+    let mut widths = widths.into_iter().filter(|w| *w != 0.0);
+    let first = widths.next();
+    widths.all(|w| Some(w) == first)
+}
+
+bitflags! {
+    #[derive(Debug)]
+    struct FontFlags: u32 {
+        const FIXED_PITCH = 1 << 0;
+        const SERIF = 1 << 1;
+        const SYMBOLIC = 1 << 2;
+        const SCRIPT = 1 << 3;
+        const NON_SYMBOLIC = 1 << 5;
+        const ITALIC = 1 << 6;
+        const ALL_CAP = 1 << 16;
+        const SMALL_CAP = 1 << 17;
+        const FORCE_BOLD = 1 << 18;
+    }
 }
 
 #[derive(Debug)]
@@ -651,22 +647,7 @@ impl Encoding {
     }
 }
 
-bitflags! {
-    #[derive(Debug)]
-    pub(crate) struct FontFlags: u32 {
-        const FIXED_PITCH = 1 << 0;
-        const SERIF = 1 << 1;
-        const SYMBOLIC = 1 << 2;
-        const SCRIPT = 1 << 3;
-        const NON_SYMBOLIC = 1 << 5;
-        const ITALIC = 1 << 6;
-        const ALL_CAP = 1 << 16;
-        const SMALL_CAP = 1 << 17;
-        const FORCE_BOLD = 1 << 18;
-    }
-}
-
-pub(crate) fn stretch_factor(expected_width: f32, actual_width: f32) -> f64 {
+fn stretch_factor(expected_width: f32, actual_width: f32) -> f64 {
     if actual_width != 0.0 && actual_width != expected_width {
         f64::from(expected_width / actual_width)
     } else {
@@ -674,7 +655,7 @@ pub(crate) fn stretch_factor(expected_width: f32, actual_width: f32) -> f64 {
     }
 }
 
-pub(crate) fn strip_subset_prefix(name: &str) -> &str {
+fn strip_subset_prefix(name: &str) -> &str {
     match name.split_once('+') {
         Some((prefix, rest)) if prefix.len() == 6 => rest,
         _ => name,
@@ -682,12 +663,12 @@ pub(crate) fn strip_subset_prefix(name: &str) -> &str {
 }
 
 /// Return the part of a glyph name before its first period, like `h` for `h.smcp`.
-pub(crate) fn glyph_name_base(name: &str) -> Option<&str> {
+fn glyph_name_base(name: &str) -> Option<&str> {
     let (base, _) = name.split_once('.')?;
     (!base.is_empty()).then_some(base)
 }
 
-pub(crate) fn glyph_name_to_unicode(name: &str, is_zapf_dingbats: bool) -> Option<BfString> {
+fn glyph_name_to_unicode(name: &str, is_zapf_dingbats: bool) -> Option<BfString> {
     let base = name.split('.').next().unwrap_or_default();
     let mut out = String::new();
 
@@ -708,8 +689,61 @@ pub(crate) fn glyph_name_to_unicode(name: &str, is_zapf_dingbats: bool) -> Optio
         }
     }
 
-    bf_string_from_str(&out)
+    BfString::from_string(out)
 }
+
+fn unicode_from_name(name: &str) -> Option<char> {
+    let convert = |input: &str| u32::from_str_radix(input, 16).ok().and_then(char::from_u32);
+
+    name.starts_with("uni")
+        .then(|| name.get(3..).and_then(convert))
+        .or_else(|| {
+            name.starts_with("u")
+                .then(|| name.get(1..).and_then(convert))
+        })
+        .flatten()
+}
+
+fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -> Option<CMap> {
+    dict.get::<Stream<'_>>(TO_UNICODE)
+        .and_then(|s| s.decoded_data().ok())
+        // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).
+        .or_else(|| {
+            dict.get::<Name<'_>>(TO_UNICODE)
+                .and_then(|name| (cmap_resolver)(CMapName::from_bytes(name.as_ref())))
+                .map(|d| Cow::Owned(d.to_vec()))
+        })
+        .and_then(|data| CMap::parse(&data, &**cmap_resolver))
+}
+
+fn normalized_glyph_name(mut name: &str) -> &str {
+    if name == "nbspace" {
+        name = "space";
+    }
+
+    if name == "sfthyphen" {
+        name = "hyphen";
+    }
+
+    name
+}
+
+#[derive(Clone, Debug)]
+enum FontType<'a> {
+    Type1(Rc<Type1Font>),
+    TrueType(Rc<TrueTypeFont>),
+    Type0(Rc<Type0Font>),
+    Type3(Rc<Type3Font<'a>>),
+}
+
+#[derive(Default)]
+struct FontCacheInner<'a> {
+    fonts: RefCell<FxHashMap<u128, Option<Font<'a>>>>,
+    programs: ProgramMap,
+}
+
+type ProgramMap = RefCell<FxHashMap<u128, Option<FontProgram>>>;
+type HintedScalers = FxHashMap<(u128, u32), Option<Rc<ScalerFont>>>;
 
 fn uni_component(component: &str) -> Option<String> {
     let digits = component.strip_prefix("uni")?.as_bytes();
@@ -748,54 +782,6 @@ fn parse_uppercase_hex(digits: &[u8]) -> Option<u32> {
     })
 }
 
-fn bf_string_from_str(s: &str) -> Option<BfString> {
-    let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => Some(BfString::Char(c)),
-        (Some(_), Some(_)) => Some(BfString::String(s.to_string())),
-        (None, _) => None,
-    }
-}
-
-pub(crate) fn unicode_from_name(name: &str) -> Option<char> {
-    let convert = |input: &str| u32::from_str_radix(input, 16).ok().and_then(char::from_u32);
-
-    name.starts_with("uni")
-        .then(|| name.get(3..).and_then(convert))
-        .or_else(|| {
-            name.starts_with("u")
-                .then(|| name.get(1..).and_then(convert))
-        })
-        .flatten()
-}
-
-pub(crate) fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -> Option<CMap> {
-    dict.get::<Stream<'_>>(TO_UNICODE)
-        .and_then(|s| s.decoded_data().ok())
-        // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).
-        .or_else(|| {
-            dict.get::<Name<'_>>(TO_UNICODE)
-                .and_then(|name| (cmap_resolver)(CMapName::from_bytes(name.as_ref())))
-                .map(|d| Cow::Owned(d.to_vec()))
-        })
-        .and_then(|data| {
-            let cmap_resolver = cmap_resolver.clone();
-            CMap::parse(&data, move |name| (cmap_resolver)(name))
-        })
-}
-
-pub(crate) fn normalized_glyph_name(mut name: &str) -> &str {
-    if name == "nbspace" {
-        name = "space";
-    }
-
-    if name == "sfthyphen" {
-        name = "hyphen";
-    }
-
-    name
-}
-
 #[cfg(test)]
 mod tests {
     use super::glyph_name_to_unicode;
@@ -832,5 +818,76 @@ mod tests {
         assert_eq!(map("uni000A0020").as_deref(), Some("\n "));
         assert_eq!(map("u41"), None);
         assert_eq!(map("u110000"), None);
+    }
+
+    #[test]
+    fn standard_font_without_resolved_program() {
+        use super::{
+            CMapResolverFn, CharCode, FontCache, FontGlyph, FontResolverFn, GlyphId, HintingCache,
+            StandardFont,
+        };
+        use hayro_syntax::Pdf;
+        use hayro_syntax::object::Dict;
+        use hayro_syntax::object::dict::keys::FONT;
+        use std::sync::Arc;
+
+        let pdf_bytes = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100]\n\
+  /Resources << /Font <<\n\
+    /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\n\
+    /F2 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >>\n\
+  >> >>\n\
+  /Contents 4 0 R >> endobj\n\
+4 0 obj << /Length 0 >> stream\nendstream\nendobj\n\
+trailer << /Root 1 0 R >>\n%%EOF";
+
+        let pdf = Pdf::new(pdf_bytes.to_vec()).unwrap();
+        let fonts = pdf.pages()[0]
+            .raw()
+            .get::<Dict<'_>>(b"Resources")
+            .unwrap()
+            .get::<Dict<'_>>(FONT)
+            .unwrap();
+
+        let no_program: FontResolverFn = Arc::new(|_| None);
+        let no_cmap: CMapResolverFn = Arc::new(|_| None);
+        let cache = FontCache::new();
+        let hinting = HintingCache::new();
+
+        let f1_dict = fonts.get::<Dict<'_>>(b"F1").unwrap();
+        let helvetica = cache.font(&f1_dict, &no_program, &no_cmap).unwrap();
+        let code_a = CharCode::single_byte(b'A');
+        assert_eq!(helvetica.map_code(code_a), GlyphId::NOTDEF);
+        assert_eq!(helvetica.code_advance(code_a).x, 667.0);
+        assert_eq!(helvetica.glyph_stretch(GlyphId::NOTDEF, code_a), 1.0);
+
+        let FontGlyph::Outline(glyph_a) = helvetica.glyph(GlyphId::NOTDEF, code_a) else {
+            panic!("expected outline glyph");
+        };
+        assert_eq!(glyph_a.as_unicode(), Some(BfString::Char('A')));
+        assert_eq!(glyph_a.advance_width(), Some(667.0));
+        assert!(glyph_a.outline().is_empty());
+        assert!(glyph_a.hinted_outline(12.0, &hinting).unwrap().is_empty());
+        assert!(glyph_a.font_data().is_none());
+
+        let f2_dict = fonts.get::<Dict<'_>>(b"F2").unwrap();
+        let symbol = cache.font(&f2_dict, &no_program, &no_cmap).unwrap();
+        let FontGlyph::Outline(alpha) = symbol.glyph(GlyphId::NOTDEF, CharCode::single_byte(b'a'))
+        else {
+            panic!("expected outline glyph");
+        };
+        assert_eq!(alpha.as_unicode(), Some(BfString::Char('\u{03B1}')));
+        assert_eq!(alpha.advance_width(), Some(631.0));
+        assert_ne!(
+            glyph_a.identifier().font_key(),
+            alpha.identifier().font_key()
+        );
+
+        let direct = cache
+            .standard_font(StandardFont::Courier, &no_program)
+            .unwrap();
+        assert_eq!(direct.code_advance(CharCode::single_byte(b'M')).x, 600.0);
     }
 }

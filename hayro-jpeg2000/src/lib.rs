@@ -55,10 +55,11 @@ but the difference gap should not be too large.
 # Safety
 By default, the crate has the `simd` feature enabled, which uses the
 [`fearless_simd`](https://github.com/linebender/fearless_simd) crate to accelerate
-important parts of the pipeline. If you want to eliminate any usage of unsafe
-in this crate as well as its dependencies, you can simply disable this
-feature, at the cost of worse decoding performance. Unsafe code is forbidden
-via a crate-level attribute.
+important parts of the pipeline. Alternatively, the `jxl-simd` feature selects
+[`jxl_simd`](https://github.com/libjxl/jxl-rs) as the SIMD backend. If you want
+to eliminate any usage of unsafe in this crate as well as its dependencies, you
+can disable both SIMD features, at the cost of worse decoding performance. Unsafe
+code is forbidden via a crate-level attribute.
 
 The crate is `no_std` compatible but requires an allocator to be available.
 */
@@ -82,13 +83,13 @@ use crate::jp2::icc::ICCMetadata;
 
 mod cancel;
 pub mod error;
-pub(crate) mod math;
+mod math;
 mod sync;
 
 use cancel::{CHUNK, Cancel};
 pub use cancel::{CancelCheck, CancelHandle};
 
-use crate::math::{Level, SIMD_WIDTH, Simd, dispatch, f32x8};
+use crate::math::{F32Vec, Level, MAX_SIMD_WIDTH, Simd, dispatch};
 pub use error::{
     Cancelled, ColorError, DecodeError, DecodingError, FormatError, MarkerError, Result, TileError,
     ValidationError,
@@ -100,34 +101,39 @@ pub use jp2::DecodedImage;
 pub mod integration;
 mod j2c;
 mod jp2;
-pub(crate) mod reader;
+mod reader;
 
-pub(crate) const JP2_MAGIC: &[u8] = b"\x00\x00\x00\x0C\x6A\x50\x20\x20";
-pub(crate) const CODESTREAM_MAGIC: &[u8] = b"\xFF\x4F\xFF\x51";
+impl DecodedImage<'_> {
+    /// The decoded components of the image.
+    pub fn components(&self) -> &[ComponentData] {
+        self.decoded_components
+    }
 
-/// Settings to apply during decoding.
-#[derive(Debug, Clone)]
-pub struct DecodeSettings {
-    /// Whether to resolve palette indices to colors instead of returning them as grayscale.
-    pub resolve_palette_indices: bool,
-    /// Whether to reject malformed input instead of decoding it leniently.
-    pub strict: bool,
-    /// A hint for the target resolution that the image should be decoded at.
-    pub target_resolution: Option<(u32, u32)>,
-    /// A check for cancelling decoding.
-    pub cancel: Option<CancelHandle>,
-}
+    /// Return the decoded image as interleaved unsigned 8-bit sample data.
+    pub fn data_u8(&self) -> core::result::Result<Vec<u8>, Cancelled> {
+        let components = self.components();
+        let buffer_size = components[0].samples().len() * components.len();
+        let mut buf = vec![0; buffer_size];
+        self.store_u8_into(&mut buf)?;
 
-impl Default for DecodeSettings {
-    fn default() -> Self {
-        Self {
-            resolve_palette_indices: true,
-            strict: false,
-            target_resolution: None,
-            cancel: None,
-        }
+        Ok(buf)
+    }
+
+    /// Store the decoded image as interleaved 8-bit samples into `buf`, which must fit exactly.
+    pub fn store_u8_into(&self, buf: &mut [u8]) -> core::result::Result<(), Cancelled> {
+        let components = self.components();
+        assert_eq!(
+            buf.len(),
+            components[0].samples().len() * components.len(),
+            "buffer has the wrong size"
+        );
+
+        interleave_and_convert(self, buf)
     }
 }
+
+const JP2_MAGIC: &[u8] = b"\x00\x00\x00\x0C\x6A\x50\x20\x20";
+const CODESTREAM_MAGIC: &[u8] = b"\xFF\x4F\xFF\x51";
 
 /// A JPEG2000 image or codestream.
 pub struct Image<'a> {
@@ -238,7 +244,70 @@ impl<'a> Image<'a> {
     }
 }
 
-pub(crate) fn resolve_alpha_and_color_space(
+/// Settings to apply during decoding.
+#[derive(Debug, Clone)]
+pub struct DecodeSettings {
+    /// Whether to resolve palette indices to colors instead of returning them as grayscale.
+    pub resolve_palette_indices: bool,
+    /// Whether to reject malformed input instead of decoding it leniently.
+    pub strict: bool,
+    /// A hint for the target resolution that the image should be decoded at.
+    pub target_resolution: Option<(u32, u32)>,
+    /// A check for cancelling decoding.
+    pub cancel: Option<CancelHandle>,
+}
+
+impl Default for DecodeSettings {
+    fn default() -> Self {
+        Self {
+            resolve_palette_indices: true,
+            strict: false,
+            target_resolution: None,
+            cancel: None,
+        }
+    }
+}
+
+/// The color space of the image.
+#[derive(Debug, Clone)]
+pub enum ColorSpace {
+    /// A grayscale image.
+    Gray,
+    /// An RGB image.
+    RGB,
+    /// A CMYK image.
+    CMYK,
+    /// An unknown color space.
+    Unknown {
+        /// The number of channels of the color space.
+        num_channels: u8,
+    },
+    /// An image based on an ICC profile.
+    Icc {
+        /// The raw data of the ICC profile.
+        profile: Vec<u8>,
+        /// The number of channels used by the ICC profile.
+        num_channels: u8,
+    },
+}
+
+impl ColorSpace {
+    /// Return the number of expected channels for the color space.
+    pub fn num_channels(&self) -> u8 {
+        match self {
+            Self::Gray => 1,
+            Self::RGB => 3,
+            Self::CMYK => 4,
+            Self::Unknown { num_channels } => *num_channels,
+            Self::Icc {
+                num_channels: num_components,
+                ..
+            } => *num_components,
+        }
+    }
+}
+
+fn resolve_alpha_and_color_space(
     boxes: &ImageBoxes,
     header: &Header,
     settings: &DecodeSettings,
@@ -300,299 +369,6 @@ pub(crate) fn resolve_alpha_and_color_space(
     Ok((color_space, has_alpha))
 }
 
-/// The color space of the image.
-#[derive(Debug, Clone)]
-pub enum ColorSpace {
-    /// A grayscale image.
-    Gray,
-    /// An RGB image.
-    RGB,
-    /// A CMYK image.
-    CMYK,
-    /// An unknown color space.
-    Unknown {
-        /// The number of channels of the color space.
-        num_channels: u8,
-    },
-    /// An image based on an ICC profile.
-    Icc {
-        /// The raw data of the ICC profile.
-        profile: Vec<u8>,
-        /// The number of channels used by the ICC profile.
-        num_channels: u8,
-    },
-}
-
-impl ColorSpace {
-    /// Return the number of expected channels for the color space.
-    pub fn num_channels(&self) -> u8 {
-        match self {
-            Self::Gray => 1,
-            Self::RGB => 3,
-            Self::CMYK => 4,
-            Self::Unknown { num_channels } => *num_channels,
-            Self::Icc {
-                num_channels: num_components,
-                ..
-            } => *num_components,
-        }
-    }
-}
-
-/// A bitmap storing the decoded result of the image.
-pub struct Bitmap {
-    /// The color space of the image.
-    pub color_space: ColorSpace,
-    /// The interleaved 8-bit samples, with the alpha channel last.
-    pub data: Vec<u8>,
-    /// Whether the image has an alpha channel.
-    pub has_alpha: bool,
-    /// The width of the image.
-    pub width: u32,
-    /// The height of the image.
-    pub height: u32,
-    /// The original bit depth of the image.
-    pub original_bit_depth: u8,
-}
-
-impl DecodedImage<'_> {
-    /// The decoded components of the image.
-    pub fn components(&self) -> &[ComponentData] {
-        self.decoded_components
-    }
-
-    /// Return the decoded image as interleaved unsigned 8-bit sample data.
-    pub fn data_u8(&self) -> core::result::Result<Vec<u8>, Cancelled> {
-        let components = self.components();
-        let buffer_size = components[0].samples().len() * components.len();
-        let mut buf = vec![0; buffer_size];
-        self.store_u8_into(&mut buf)?;
-
-        Ok(buf)
-    }
-
-    /// Store the decoded image as interleaved 8-bit samples into `buf`, which must fit exactly.
-    pub fn store_u8_into(&self, buf: &mut [u8]) -> core::result::Result<(), Cancelled> {
-        interleave_and_convert(self, buf)
-    }
-}
-
-fn interleave_and_convert(
-    image: &DecodedImage<'_>,
-    buf: &mut [u8],
-) -> core::result::Result<(), Cancelled> {
-    let cancel = image.cancel;
-    let components = &*image.decoded_components;
-    let num_components = components.len();
-
-    let mut all_same_bit_depth = Some(components[0].bit_depth);
-
-    for component in components.iter().skip(1) {
-        if Some(component.bit_depth) != all_same_bit_depth {
-            all_same_bit_depth = None;
-        }
-    }
-
-    let max_len = components[0].container.truncated().len();
-
-    let mut output_iter = buf.iter_mut();
-
-    fn to_u8_scale(bit_depth: u8) -> f32 {
-        255.0 / ((1_u32 << bit_depth) - 1) as f32
-    }
-
-    if let Some(bit_depth) = all_same_bit_depth
-        && num_components <= 4
-    {
-        let scale = to_u8_scale(bit_depth);
-        let max_len = max_len.min(buf.len() / num_components);
-        let mut start = 0;
-        while start < max_len {
-            cancel.check()?;
-
-            let end = (start + CHUNK).min(max_len);
-            let plane = |c: usize| &components[c].container[start..end];
-            let out = &mut buf[start * num_components..end * num_components];
-            match num_components {
-                1 => interleave_to_u8([plane(0)], scale, out),
-                2 => interleave_to_u8([plane(0), plane(1)], scale, out),
-                3 => interleave_to_u8([plane(0), plane(1), plane(2)], scale, out),
-                4 => interleave_to_u8([plane(0), plane(1), plane(2), plane(3)], scale, out),
-                _ => unreachable!(),
-            }
-            start = end;
-        }
-    } else {
-        let scales = components
-            .iter()
-            .map(|c| to_u8_scale(c.bit_depth))
-            .collect::<Vec<_>>();
-
-        for sample in 0..max_len {
-            if sample % CHUNK == 0 {
-                cancel.check()?;
-            }
-
-            for (channel, scale) in components.iter().zip(&scales) {
-                *output_iter.next().unwrap() = math::round_to_u8(channel.container[sample] * scale);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn interleave_to_u8<const N: usize>(planes: [&[f32]; N], scale: f32, out: &mut [u8]) {
-    dispatch!(Level::new(), simd => interleave_to_u8_impl(simd, planes, scale, out));
-}
-
-#[inline(always)]
-fn interleave_to_u8_impl<S: Simd, const N: usize>(
-    simd: S,
-    planes: [&[f32]; N],
-    scale: f32,
-    out: &mut [u8],
-) {
-    let pixels = planes
-        .iter()
-        .map(|plane| plane.len())
-        .fold(out.len() / N, usize::min);
-    let blocks = pixels / 16 * 16;
-    let (out, tail) = out[..pixels * N].split_at_mut(blocks * N);
-    let plane = |c: usize| planes[c][..blocks].as_chunks::<16>().0;
-
-    match N {
-        1 => {
-            for (out, c0) in out.as_chunks_mut::<16>().0.iter_mut().zip(plane(0)) {
-                math::round_and_interleave(simd, [c0], scale, out);
-            }
-        }
-        2 => {
-            for ((out, c0), c1) in out
-                .as_chunks_mut::<32>()
-                .0
-                .iter_mut()
-                .zip(plane(0))
-                .zip(plane(1))
-            {
-                math::round_and_interleave(simd, [c0, c1], scale, out);
-            }
-        }
-        3 => {
-            for (((out, c0), c1), c2) in out
-                .as_chunks_mut::<48>()
-                .0
-                .iter_mut()
-                .zip(plane(0))
-                .zip(plane(1))
-                .zip(plane(2))
-            {
-                math::round_and_interleave(simd, [c0, c1, c2], scale, out);
-            }
-        }
-        4 => {
-            for ((((out, c0), c1), c2), c3) in out
-                .as_chunks_mut::<64>()
-                .0
-                .iter_mut()
-                .zip(plane(0))
-                .zip(plane(1))
-                .zip(plane(2))
-                .zip(plane(3))
-            {
-                math::round_and_interleave(simd, [c0, c1, c2, c3], scale, out);
-            }
-        }
-        _ => unreachable!(),
-    }
-
-    for (i, pixel) in tail.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-        for (value, plane) in pixel.iter_mut().zip(planes) {
-            *value = math::round_to_u8(plane[blocks + i] * scale);
-        }
-    }
-}
-
-fn convert_color_space(image: &mut DecodedImage<'_>, bit_depth: u8) -> Result<()> {
-    let cancel = image.cancel;
-
-    if let Some(jp2::colr::ColorSpace::Enumerated(e)) = &image
-        .boxes
-        .color_specification
-        .as_ref()
-        .map(|i| &i.color_space)
-    {
-        match e {
-            EnumeratedColorspace::Sycc => {
-                dispatch!(Level::new(), simd => {
-                    sycc_to_rgb(simd, image.decoded_components, bit_depth, cancel)
-                })?;
-            }
-            EnumeratedColorspace::CieLab(cielab) => {
-                dispatch!(Level::new(), simd => {
-                    cielab_to_rgb(simd, image.decoded_components, bit_depth, cielab, cancel)
-                })?;
-            }
-            EnumeratedColorspace::Ycck => {
-                dispatch!(Level::new(), simd => {
-                    ycck_to_cmyk(simd, image.decoded_components, bit_depth, cancel)
-                })?;
-            }
-            _ => {}
-        }
-    }
-
-    Ok(())
-}
-
-fn get_color_space(boxes: &ImageBoxes, num_components: usize) -> Result<ColorSpace> {
-    let cs = match boxes
-        .color_specification
-        .as_ref()
-        .map(|c| &c.color_space)
-        .unwrap_or(&jp2::colr::ColorSpace::Unknown)
-    {
-        jp2::colr::ColorSpace::Enumerated(e) => match e {
-            EnumeratedColorspace::Cmyk | EnumeratedColorspace::Ycck => ColorSpace::CMYK,
-            EnumeratedColorspace::Srgb => ColorSpace::RGB,
-            EnumeratedColorspace::RommRgb => ColorSpace::Icc {
-                profile: include_bytes!("../assets/ProPhoto-v2-micro.icc").to_vec(),
-                num_channels: 3,
-            },
-            EnumeratedColorspace::EsRgb => ColorSpace::RGB,
-            EnumeratedColorspace::Greyscale => ColorSpace::Gray,
-            EnumeratedColorspace::Sycc => ColorSpace::RGB,
-            EnumeratedColorspace::CieLab(_) => ColorSpace::Icc {
-                profile: include_bytes!("../assets/LAB.icc").to_vec(),
-                num_channels: 3,
-            },
-            _ => bail!(FormatError::Unsupported),
-        },
-        jp2::colr::ColorSpace::Icc(icc) => {
-            if let Some(metadata) = ICCMetadata::from_data(icc) {
-                ColorSpace::Icc {
-                    profile: icc.clone(),
-                    num_channels: metadata.color_space.num_components(),
-                }
-            } else {
-                // Fall back to RGB for unparseable profiles (OpenJPEG test orb-blue10-lin-jp2).
-                ColorSpace::RGB
-            }
-        }
-        jp2::colr::ColorSpace::Unknown => match num_components {
-            1 => ColorSpace::Gray,
-            3 => ColorSpace::RGB,
-            4 => ColorSpace::CMYK,
-            _ => ColorSpace::Unknown {
-                num_channels: u8::try_from(num_components)
-                    .map_err(|_| ValidationError::TooManyChannels)?,
-            },
-        },
-    };
-
-    Ok(cs)
-}
-
 fn resolve_palette_indices(
     components: Vec<ComponentData>,
     boxes: &ImageBoxes,
@@ -624,7 +400,7 @@ fn resolve_palette_indices(
                     .ok_or(ColorError::PaletteResolutionFailed)?;
 
                 let mut mapped =
-                    Vec::with_capacity(component.container.truncated().len() + SIMD_WIDTH);
+                    Vec::with_capacity(component.container.truncated().len() + MAX_SIMD_WIDTH);
 
                 for (i, &sample) in component.container.truncated().iter().enumerate() {
                     if i % CHUNK == 0 {
@@ -642,12 +418,119 @@ fn resolve_palette_indices(
                 resolved.push(ComponentData {
                     container: math::SimdBuffer::new(mapped),
                     bit_depth: column_info.bit_depth,
+                    is_signed: false,
                 });
             }
         }
     }
 
     Ok(resolved)
+}
+
+fn convert_color_space(image: &mut DecodedImage<'_>, bit_depth: u8) -> Result<()> {
+    let cancel = image.cancel;
+
+    if let Some(jp2::colr::ColorSpace::Enumerated(e)) = &image
+        .boxes
+        .color_specification
+        .as_ref()
+        .map(|i| &i.color_space)
+    {
+        match e {
+            EnumeratedColorspace::Sycc => {
+                make_unsigned(image.decoded_components);
+                dispatch!(Level::new(), simd => {
+                    sycc_to_rgb(simd, image.decoded_components, cancel)
+                })?;
+            }
+            EnumeratedColorspace::CieLab(cielab) => {
+                make_unsigned(image.decoded_components);
+                dispatch!(Level::new(), simd => {
+                    cielab_to_rgb(simd, image.decoded_components, bit_depth, cielab, cancel)
+                })?;
+            }
+            EnumeratedColorspace::Ycck => {
+                make_unsigned(image.decoded_components);
+                dispatch!(Level::new(), simd => {
+                    ycck_to_cmyk(simd, image.decoded_components, cancel)
+                })?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn make_unsigned(components: &mut [ComponentData]) {
+    for component in components.iter_mut().filter(|c| c.is_signed) {
+        component.is_signed = false;
+        component.level_shift_and_clamp();
+    }
+}
+
+#[inline(always)]
+fn sycc_to_rgb<S: Simd>(
+    simd: S,
+    components: &mut [ComponentData],
+    cancel: Cancel<'_>,
+) -> Result<()> {
+    let (head, _) = components
+        .split_at_mut_checked(3)
+        .ok_or(ColorError::SyccConversionFailed)?;
+
+    let [y, cb, cr] = head else {
+        unreachable!();
+    };
+
+    let luma_depth = y.bit_depth;
+    let max_value = ((1_u32 << luma_depth) - 1) as f32;
+    let cb_offset = (1_u32 << (cb.bit_depth - 1)) as f32;
+    let cr_offset = (1_u32 << (cr.bit_depth - 1)) as f32;
+    let cb_scale = max_value / ((1_u32 << cb.bit_depth) - 1) as f32;
+    let cr_scale = max_value / ((1_u32 << cr.bit_depth) - 1) as f32;
+
+    let cb_offset_v = F32Vec::splat(simd, cb_offset);
+    let cr_offset_v = F32Vec::splat(simd, cr_offset);
+    let cb_scale_v = F32Vec::splat(simd, cb_scale);
+    let cr_scale_v = F32Vec::splat(simd, cr_scale);
+    let max_v = F32Vec::splat(simd, max_value);
+    let zero_v = F32Vec::splat(simd, 0.0);
+    let cr_to_r = F32Vec::splat(simd, 1.402);
+    let cb_to_g = F32Vec::splat(simd, -0.344136);
+    let cr_to_g = F32Vec::splat(simd, -0.714136);
+    let cb_to_b = F32Vec::splat(simd, 1.772);
+
+    let lanes = S::LANES;
+
+    for (i, ((y_chunk, cb_chunk), cr_chunk)) in y
+        .container
+        .chunks_exact_mut(lanes)
+        .zip(cb.container.chunks_exact_mut(lanes))
+        .zip(cr.container.chunks_exact_mut(lanes))
+        .enumerate()
+    {
+        if i % (CHUNK / lanes) == 0 {
+            cancel.check()?;
+        }
+
+        let y_v = F32Vec::from_slice(simd, y_chunk);
+        let cb_v = (F32Vec::from_slice(simd, cb_chunk) - cb_offset_v) * cb_scale_v;
+        let cr_v = (F32Vec::from_slice(simd, cr_chunk) - cr_offset_v) * cr_scale_v;
+
+        let r = cr_v.mul_add(cr_to_r, y_v);
+        let g = cr_v.mul_add(cr_to_g, cb_v.mul_add(cb_to_g, y_v));
+        let b = cb_v.mul_add(cb_to_b, y_v);
+
+        r.min(max_v).max(zero_v).store(y_chunk);
+        g.min(max_v).max(zero_v).store(cb_chunk);
+        b.min(max_v).max(zero_v).store(cr_chunk);
+    }
+
+    cb.bit_depth = luma_depth;
+    cr.bit_depth = luma_depth;
+
+    Ok(())
 }
 
 #[inline(always)]
@@ -708,30 +591,30 @@ fn cielab_to_rgb<S: Simd>(
     let b_offset = (min_b + 128.0) * scale_ab_final;
     let b_scale = (max_b - min_b) / divisor_b * scale_ab_final;
 
-    let l_offset_v = f32x8::splat(simd, l_offset);
-    let l_scale_v = f32x8::splat(simd, l_scale);
-    let a_offset_v = f32x8::splat(simd, a_offset);
-    let a_scale_v = f32x8::splat(simd, a_scale);
-    let b_offset_v = f32x8::splat(simd, b_offset);
-    let b_scale_v = f32x8::splat(simd, b_scale);
+    let l_offset_v = F32Vec::splat(simd, l_offset);
+    let l_scale_v = F32Vec::splat(simd, l_scale);
+    let a_offset_v = F32Vec::splat(simd, a_offset);
+    let a_scale_v = F32Vec::splat(simd, a_scale);
+    let b_offset_v = F32Vec::splat(simd, b_offset);
+    let b_scale_v = F32Vec::splat(simd, b_scale);
+
+    let lanes = S::LANES;
 
     // Only normalizes the Lab values; the color conversion happens through the Lab ICC profile.
     for (i, ((l_chunk, a_chunk), b_chunk)) in l
         .container
-        .as_chunks_mut::<SIMD_WIDTH>()
-        .0
-        .iter_mut()
-        .zip(a.container.as_chunks_mut::<SIMD_WIDTH>().0)
-        .zip(b.container.as_chunks_mut::<SIMD_WIDTH>().0)
+        .chunks_exact_mut(lanes)
+        .zip(a.container.chunks_exact_mut(lanes))
+        .zip(b.container.chunks_exact_mut(lanes))
         .enumerate()
     {
-        if i % (CHUNK / SIMD_WIDTH) == 0 {
+        if i % (CHUNK / lanes) == 0 {
             cancel.check()?;
         }
 
-        let l_v = f32x8::from_slice(simd, l_chunk);
-        let a_v = f32x8::from_slice(simd, a_chunk);
-        let b_v = f32x8::from_slice(simd, b_chunk);
+        let l_v = F32Vec::from_slice(simd, l_chunk);
+        let a_v = F32Vec::from_slice(simd, a_chunk);
+        let b_v = F32Vec::from_slice(simd, b_chunk);
 
         l_v.mul_add(l_scale_v, l_offset_v).store(l_chunk);
         a_v.mul_add(a_scale_v, a_offset_v).store(a_chunk);
@@ -745,22 +628,23 @@ fn cielab_to_rgb<S: Simd>(
 fn ycck_to_cmyk<S: Simd>(
     simd: S,
     components: &mut [ComponentData],
-    bit_depth: u8,
     cancel: Cancel<'_>,
 ) -> Result<()> {
-    sycc_to_rgb(simd, components, bit_depth, cancel)?;
+    sycc_to_rgb(simd, components, cancel)?;
 
-    let max_value = ((1_u32 << bit_depth) - 1) as f32;
-    let max_v = f32x8::splat(simd, max_value);
+    let lanes = S::LANES;
+    let luma_depth = components[0].bit_depth;
+    let max_value = ((1_u32 << luma_depth) - 1) as f32;
+    let max_v = F32Vec::splat(simd, max_value);
 
     for component in components.iter_mut().take(3) {
         cancel.check()?;
 
-        let (chunks, remainder) = component.container.as_chunks_mut::<SIMD_WIDTH>();
-        for chunk in chunks {
-            (max_v - f32x8::from_slice(simd, chunk)).store(chunk);
+        let mut chunks = component.container.chunks_exact_mut(lanes);
+        for chunk in &mut chunks {
+            (max_v - F32Vec::from_slice(simd, chunk)).store(chunk);
         }
-        for value in remainder {
+        for value in chunks.into_remainder() {
             *value = max_value - *value;
         }
     }
@@ -768,56 +652,126 @@ fn ycck_to_cmyk<S: Simd>(
     Ok(())
 }
 
-fn sycc_to_rgb<S: Simd>(
-    simd: S,
-    components: &mut [ComponentData],
-    bit_depth: u8,
-    cancel: Cancel<'_>,
-) -> Result<()> {
-    let offset = (1_u32 << (bit_depth as u32 - 1)) as f32;
-    let max_value = ((1_u32 << bit_depth as u32) - 1) as f32;
+fn interleave_and_convert(
+    image: &DecodedImage<'_>,
+    buf: &mut [u8],
+) -> core::result::Result<(), Cancelled> {
+    let cancel = image.cancel;
+    let components = &*image.decoded_components;
+    let num_components = components.len();
 
-    let (head, _) = components
-        .split_at_mut_checked(3)
-        .ok_or(ColorError::SyccConversionFailed)?;
+    let mut all_same_bit_depth = Some(components[0].bit_depth);
 
-    let [y, cb, cr] = head else {
-        unreachable!();
-    };
-
-    let offset_v = f32x8::splat(simd, offset);
-    let max_v = f32x8::splat(simd, max_value);
-    let zero_v = f32x8::splat(simd, 0.0);
-    let cr_to_r = f32x8::splat(simd, 1.402);
-    let cb_to_g = f32x8::splat(simd, -0.344136);
-    let cr_to_g = f32x8::splat(simd, -0.714136);
-    let cb_to_b = f32x8::splat(simd, 1.772);
-
-    for (i, ((y_chunk, cb_chunk), cr_chunk)) in y
-        .container
-        .as_chunks_mut::<SIMD_WIDTH>()
-        .0
-        .iter_mut()
-        .zip(cb.container.as_chunks_mut::<SIMD_WIDTH>().0)
-        .zip(cr.container.as_chunks_mut::<SIMD_WIDTH>().0)
-        .enumerate()
-    {
-        if i % (CHUNK / SIMD_WIDTH) == 0 {
-            cancel.check()?;
+    for component in components.iter().skip(1) {
+        if Some(component.bit_depth) != all_same_bit_depth {
+            all_same_bit_depth = None;
         }
+    }
 
-        let y_v = f32x8::from_slice(simd, y_chunk);
-        let cb_v = f32x8::from_slice(simd, cb_chunk) - offset_v;
-        let cr_v = f32x8::from_slice(simd, cr_chunk) - offset_v;
+    let max_len = components[0].container.truncated().len();
 
-        let r = cr_v.mul_add(cr_to_r, y_v);
-        let g = cr_v.mul_add(cr_to_g, cb_v.mul_add(cb_to_g, y_v));
-        let b = cb_v.mul_add(cb_to_b, y_v);
+    fn to_u8_scale(bit_depth: u8) -> f32 {
+        255.0 / ((1_u32 << bit_depth) - 1) as f32
+    }
 
-        r.min(max_v).max(zero_v).store(y_chunk);
-        g.min(max_v).max(zero_v).store(cb_chunk);
-        b.min(max_v).max(zero_v).store(cr_chunk);
+    if let Some(bit_depth) = all_same_bit_depth
+        && num_components <= 4
+        && !components.iter().any(|c| c.is_signed)
+    {
+        let scale = to_u8_scale(bit_depth);
+        let mut start = 0;
+        while start < max_len {
+            cancel.check()?;
+
+            let end = (start + CHUNK).min(max_len);
+            let plane = |c: usize| &components[c].container[start..end];
+            let out = &mut buf[start * num_components..end * num_components];
+            match num_components {
+                1 => interleave_to_u8([plane(0)], scale, out),
+                2 => interleave_to_u8([plane(0), plane(1)], scale, out),
+                3 => interleave_to_u8([plane(0), plane(1), plane(2)], scale, out),
+                4 => interleave_to_u8([plane(0), plane(1), plane(2), plane(3)], scale, out),
+                _ => unreachable!(),
+            }
+            start = end;
+        }
+    } else {
+        let conversions = components
+            .iter()
+            .map(|c| {
+                let offset = if c.is_signed {
+                    (1_u32 << (c.bit_depth - 1)) as f32
+                } else {
+                    0.0
+                };
+                (offset, to_u8_scale(c.bit_depth))
+            })
+            .collect::<Vec<_>>();
+
+        for (sample, out) in buf.chunks_exact_mut(num_components).enumerate() {
+            if sample % CHUNK == 0 {
+                cancel.check()?;
+            }
+
+            for ((value, channel), (offset, scale)) in
+                out.iter_mut().zip(components).zip(&conversions)
+            {
+                *value = math::round_to_u8((channel.container[sample] + offset) * scale);
+            }
+        }
     }
 
     Ok(())
+}
+
+fn interleave_to_u8<const N: usize>(planes: [&[f32]; N], scale: f32, out: &mut [u8]) {
+    dispatch!(Level::new(), simd => math::interleave_to_u8(simd, planes, scale, out));
+}
+
+fn get_color_space(boxes: &ImageBoxes, num_components: usize) -> Result<ColorSpace> {
+    let cs = match boxes
+        .color_specification
+        .as_ref()
+        .map(|c| &c.color_space)
+        .unwrap_or(&jp2::colr::ColorSpace::Unknown)
+    {
+        jp2::colr::ColorSpace::Enumerated(e) => match e {
+            EnumeratedColorspace::Cmyk | EnumeratedColorspace::Ycck => ColorSpace::CMYK,
+            EnumeratedColorspace::Srgb => ColorSpace::RGB,
+            EnumeratedColorspace::RommRgb => ColorSpace::Icc {
+                profile: include_bytes!("../assets/ProPhoto-v2-micro.icc").to_vec(),
+                num_channels: 3,
+            },
+            EnumeratedColorspace::EsRgb => ColorSpace::RGB,
+            EnumeratedColorspace::Greyscale => ColorSpace::Gray,
+            EnumeratedColorspace::Sycc => ColorSpace::RGB,
+            EnumeratedColorspace::CieLab(_) => ColorSpace::Icc {
+                profile: include_bytes!("../assets/LAB.icc").to_vec(),
+                num_channels: 3,
+            },
+            _ => bail!(FormatError::Unsupported),
+        },
+        jp2::colr::ColorSpace::Icc(icc) => {
+            if let Some(metadata) = ICCMetadata::from_data(icc) {
+                ColorSpace::Icc {
+                    profile: icc.clone(),
+                    num_channels: metadata.color_space.num_components(),
+                }
+            } else {
+                // Fall back to RGB for unparseable profiles (OpenJPEG test orb-blue10-lin-jp2).
+                ColorSpace::RGB
+            }
+        }
+        jp2::colr::ColorSpace::Unknown => match num_components {
+            1 => ColorSpace::Gray,
+            3 => ColorSpace::RGB,
+            4 => ColorSpace::CMYK,
+            _ => ColorSpace::Unknown {
+                num_channels: u8::try_from(num_components)
+                    .map_err(|_| ValidationError::TooManyChannels)?,
+            },
+        },
+    };
+
+    Ok(cs)
 }

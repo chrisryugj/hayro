@@ -1,8 +1,8 @@
 use crate::StrokeProps;
 use crate::color::{AlphaColor, ColorComponents, ColorSpace};
 use crate::context::Context;
-use crate::convert::{convert_line_cap, convert_line_join};
-use crate::font::{Font, UNITS_PER_EM};
+use crate::convert::{convert_dash_array, convert_line_cap, convert_line_join};
+use crate::font::{CharCode, Font, UNITS_PER_EM};
 use crate::function::{Function, TransferFunction};
 use crate::interpret::text::TextRenderingMode;
 use crate::pattern::Pattern;
@@ -59,12 +59,6 @@ impl ActiveTransferFunction {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum ClipType {
-    Dummy,
-    Real,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct State<'a> {
     pub(crate) ctm: Affine,
     pub(crate) stroke: PaintState<'a>,
@@ -72,6 +66,15 @@ pub(crate) struct State<'a> {
     pub(crate) stroke_props: StrokeProps,
     pub(crate) text_state: TextState<'a>,
     pub(crate) compositing: CompositingState<'a>,
+}
+
+impl<'a> State<'a> {
+    pub(crate) fn new(initial_transform: Affine) -> Self {
+        Self {
+            ctm: initial_transform,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for State<'_> {
@@ -87,29 +90,13 @@ impl Default for State<'_> {
     }
 }
 
-impl<'a> State<'a> {
-    pub(crate) fn new(initial_transform: Affine) -> Self {
-        Self {
-            ctm: initial_transform,
-            ..Self::default()
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum TextStateFont<'a> {
-    Font(Font<'a>),
-    Fallback(Font<'a>),
-}
-
-impl<'a> Deref for TextStateFont<'a> {
-    type Target = Font<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            TextStateFont::Font(f) => f,
-            TextStateFont::Fallback(f) => f,
-        }
+pub(crate) fn handle_gs<'a>(
+    dict: &Dict<'a>,
+    context: &mut Context<'a>,
+    parent_resources: &Resources<'a>,
+) {
+    for key in dict.keys() {
+        handle_gs_single(dict, key.clone(), context, parent_resources);
     }
 }
 
@@ -132,21 +119,6 @@ pub(crate) struct TextState<'a> {
 }
 
 impl<'a> TextState<'a> {
-    fn temp_transform(&self) -> Affine {
-        Affine::new([
-            self.font_size as f64 * self.horizontal_scaling() as f64,
-            0.0,
-            0.0,
-            self.font_size as f64,
-            0.0,
-            self.rise as f64,
-        ])
-    }
-
-    fn horizontal_scaling(&self) -> f32 {
-        self.horizontal_scaling / 100.0
-    }
-
     pub(crate) fn font_horizontal(&self) -> bool {
         self.font
             .as_ref()
@@ -173,7 +145,7 @@ impl<'a> TextState<'a> {
         self.text_matrix *= Affine::new([1.0, 0.0, 0.0, 1.0, tx as f64, ty as f64]);
     }
 
-    pub(crate) fn apply_code_advance(&mut self, char_code: u32, code_len: usize) {
+    pub(crate) fn apply_code_advance(&mut self, char_code: CharCode) {
         let glyph_advance = self
             .font
             .as_ref()
@@ -181,7 +153,7 @@ impl<'a> TextState<'a> {
             .unwrap_or(Vec2::ZERO);
         let horizontal = self.font_horizontal();
 
-        let word_space = if char_code == 32 && code_len == 1 {
+        let word_space = if char_code == (CharCode { value: 32, len: 1 }) {
             self.word_space
         } else {
             0.0
@@ -208,6 +180,21 @@ impl<'a> TextState<'a> {
     pub(crate) fn full_transform(&self) -> Affine {
         self.text_matrix * self.temp_transform()
     }
+
+    fn temp_transform(&self) -> Affine {
+        Affine::new([
+            self.font_size as f64 * self.horizontal_scaling() as f64,
+            0.0,
+            0.0,
+            self.font_size as f64,
+            0.0,
+            self.rise as f64,
+        ])
+    }
+
+    fn horizontal_scaling(&self) -> f32 {
+        self.horizontal_scaling / 100.0
+    }
 }
 
 impl Default for TextState<'_> {
@@ -225,6 +212,23 @@ impl Default for TextState<'_> {
             text_line_matrix: Affine::IDENTITY,
             rise: 0.0,
             clip_paths: BezPath::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TextStateFont<'a> {
+    Font(Font<'a>),
+    Fallback(Font<'a>),
+}
+
+impl<'a> Deref for TextStateFont<'a> {
+    type Target = Font<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            TextStateFont::Font(f) => f,
+            TextStateFont::Fallback(f) => f,
         }
     }
 }
@@ -263,17 +267,13 @@ pub(crate) struct PaintData<'a> {
     pub(crate) transfer_function: Option<ActiveTransferFunction>,
 }
 
-pub(crate) fn handle_gs<'a>(
-    dict: &Dict<'a>,
-    context: &mut Context<'a>,
-    parent_resources: &Resources<'a>,
-) {
-    for key in dict.keys() {
-        handle_gs_single(dict, key.clone(), context, parent_resources);
-    }
+#[derive(Clone, Debug)]
+pub(crate) enum ClipType {
+    Dummy,
+    Real,
 }
 
-pub(crate) fn handle_gs_single<'a>(
+fn handle_gs_single<'a>(
     dict: &Dict<'a>,
     key: Name<'_>,
     context: &mut Context<'a>,
@@ -365,11 +365,7 @@ pub(crate) fn handle_gs_single<'a>(
             let dash_phase = iter.next()?.into_number()?.as_f32();
 
             context.stroke_props_mut().dash_offset = dash_phase;
-            context.stroke_props_mut().dash_array = dash_array
-                .iter::<f32>()
-                // kurbo apparently cannot properly deal with offsets that are exactly 0.
-                .map(|n| if n == 0.0 { 0.01 } else { n })
-                .collect();
+            context.stroke_props_mut().dash_array = convert_dash_array(&dash_array);
         }
         "Type" => {}
         _ => {}

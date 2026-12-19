@@ -1,6 +1,7 @@
 use crate::FontLoader;
 use crate::GlyphId;
 use crate::generated::{glyph_names, mac_os_roman, mac_roman, standard};
+use crate::outline::{OutlineFontData, OutlineSource};
 use crate::program::{CmapPlatform, CmapSubtable, FontProgram, ProgramKind};
 use crate::standard_font::{StandardFont, StandardKind, select_standard_font};
 use crate::{
@@ -35,7 +36,13 @@ impl TrueTypeFont {
         }
 
         let fallback = || {
-            let fallback_query = FallbackFontQuery::new(dict);
+            let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
+            let widths = dict.get::<Array<'_>>(WIDTHS);
+            let fallback_query = FallbackFontQuery::new(
+                dict,
+                &descriptor,
+                widths.iter().flat_map(|w| w.iter::<f32>()),
+            );
             let standard_font = fallback_query.pick_standard_font();
 
             Some(Self {
@@ -59,10 +66,10 @@ impl TrueTypeFont {
         }
     }
 
-    pub(crate) fn program(&self) -> FontProgram {
+    pub(crate) fn source(&self) -> OutlineSource {
         match &self.kind {
-            Kind::Embedded(e) => e.base_font.clone(),
-            Kind::Standard(s) => s.program.clone(),
+            Kind::Embedded(e) => OutlineSource::Program(e.base_font.clone()),
+            Kind::Standard(s) => s.source(),
         }
     }
 
@@ -77,63 +84,23 @@ impl TrueTypeFont {
         }
     }
 
-    pub(crate) fn font_data(&self) -> Option<crate::FontData> {
-        match &self.kind {
-            Kind::Embedded(e) => Some(e.base_font.data().clone()),
-            Kind::Standard(_) => None,
-        }
-    }
+    pub(crate) fn font_data(&self, cache_key: u128) -> Option<OutlineFontData> {
+        let Kind::Embedded(e) = &self.kind else {
+            return None;
+        };
+        let flags = e.font_flags.as_ref();
 
-    pub(crate) fn postscript_name(&self) -> Option<&str> {
-        match &self.kind {
-            Kind::Embedded(e) => e.postscript_name.as_deref(),
-            Kind::Standard(_) => None,
-        }
-    }
-
-    pub(crate) fn weight(&self) -> Option<u32> {
-        match &self.kind {
-            Kind::Embedded(e) => e.base_font.weight(),
-            Kind::Standard(s) => Some(if s.is_bold() { 700 } else { 400 }),
-        }
-    }
-
-    pub(crate) fn is_italic(&self) -> bool {
-        match &self.kind {
-            Kind::Embedded(e) => {
-                if let Some(flags) = &e.font_flags
-                    && flags.contains(FontFlags::ITALIC)
-                {
-                    return true;
-                }
-                e.base_font.is_italic()
-            }
-            Kind::Standard(s) => s.is_italic(),
-        }
-    }
-
-    pub(crate) fn is_serif(&self) -> bool {
-        match &self.kind {
-            Kind::Embedded(e) => e
-                .font_flags
-                .as_ref()
-                .is_some_and(|f| f.contains(FontFlags::SERIF)),
-            Kind::Standard(s) => s.is_serif(),
-        }
-    }
-
-    pub(crate) fn is_monospace(&self) -> bool {
-        match &self.kind {
-            Kind::Embedded(e) => {
-                if let Some(flags) = &e.font_flags
-                    && flags.contains(FontFlags::FIXED_PITCH)
-                {
-                    return true;
-                }
-                e.base_font.is_monospace()
-            }
-            Kind::Standard(s) => s.is_monospace(),
-        }
+        Some(OutlineFontData {
+            data: e.base_font.data().clone(),
+            cache_key,
+            postscript_name: e.postscript_name.clone(),
+            weight: e.base_font.weight(),
+            is_italic: flags.is_some_and(|f| f.contains(FontFlags::ITALIC))
+                || e.base_font.is_italic(),
+            is_serif: flags.is_some_and(|f| f.contains(FontFlags::SERIF)),
+            is_monospace: flags.is_some_and(|f| f.contains(FontFlags::FIXED_PITCH))
+                || e.base_font.is_monospace(),
+        })
     }
 
     pub(crate) fn map_code(&self, code: u8) -> GlyphId {
@@ -158,16 +125,85 @@ impl TrueTypeFont {
         }
 
         match &self.kind {
-            Kind::Embedded(e) => e
-                .code_to_name(code as u8)
-                .and_then(|name| glyph_name_to_unicode(name, e.is_zapf_dingbats)),
+            Kind::Embedded(e) => e.char_code_to_unicode(code as u8),
             Kind::Standard(s) => s.char_code_to_unicode(code as u8),
         }
+    }
+}
 
-        // TODO: The test PDFs below fail (but mutool can render them correctly).
-        // There is likely some other strategy that requires processing the font tables
-        // tests/pdfs/custom/font_truetype_7.pdf
-        // tests/pdfs/custom/font_truetype_6.pdf
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Width {
+    Value(f32),
+    Missing,
+}
+
+pub(crate) fn read_widths(dict: &Dict<'_>, descriptor: &Dict<'_>) -> Option<(Vec<Width>, f32)> {
+    let mut widths = Vec::new();
+
+    let first_char = dict.get::<usize>(FIRST_CHAR);
+    let last_char = dict.get::<usize>(LAST_CHAR);
+    let widths_arr = dict.get::<Array<'_>>(WIDTHS);
+    let missing_width = descriptor.get::<f32>(MISSING_WIDTH).unwrap_or(0.0);
+
+    if let (Some(fc), Some(lc), Some(w)) = (first_char, last_char, widths_arr) {
+        let count = lc.checked_sub(fc)?.checked_add(1)?;
+        widths = vec![Width::Missing; 256];
+
+        for (slot, w) in widths.iter_mut().skip(fc).zip(w.iter::<f32>().take(count)) {
+            *slot = Width::Value(w);
+        }
+    }
+
+    Some((widths, missing_width))
+}
+
+pub(crate) fn read_encoding(dict: &Dict<'_>) -> (Encoding, FxHashMap<u8, String>) {
+    fn get_encoding_base(dict: &Dict<'_>, name: Name<'_>) -> Encoding {
+        match dict.get::<Name<'_>>(name.as_ref()) {
+            Some(n) => match n.deref() {
+                WIN_ANSI_ENCODING => Encoding::WinAnsi,
+                MAC_ROMAN_ENCODING => Encoding::MacRoman,
+                MAC_EXPERT_ENCODING => Encoding::MacExpert,
+                STANDARD_ENCODING => Encoding::Standard,
+                _ => Encoding::BuiltIn,
+            },
+            None => Encoding::BuiltIn,
+        }
+    }
+
+    let mut map = FxHashMap::default();
+
+    if let Some(encoding_dict) = dict.get::<Dict<'_>>(ENCODING) {
+        if let Some(differences) = encoding_dict.get::<Array<'_>>(DIFFERENCES) {
+            let entries = differences.iter::<Object<'_>>();
+
+            let mut code = 0_i64;
+
+            for obj in entries {
+                match obj {
+                    Object::Number(num) => {
+                        code = num.as_i64();
+                    }
+                    Object::Name(name) => {
+                        if let Ok(code) = code.try_into() {
+                            map.insert(code, name.as_str().to_string());
+                        }
+                        code += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        (
+            get_encoding_base(&encoding_dict, Name::new_unescaped(BASE_ENCODING)),
+            map,
+        )
+    } else {
+        (
+            get_encoding_base(dict, Name::new_unescaped(ENCODING)),
+            FxHashMap::default(),
+        )
     }
 }
 
@@ -194,7 +230,9 @@ impl EmbeddedKind {
     fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {
         let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
 
-        let font_flags = descriptor.get::<u32>(FLAGS).and_then(FontFlags::from_bits);
+        let font_flags = descriptor
+            .get::<u32>(FLAGS)
+            .map(FontFlags::from_bits_truncate);
 
         let (widths, missing_width) = read_widths(dict, &descriptor)?;
         let (encoding, differences) = read_encoding(dict);
@@ -249,6 +287,22 @@ impl EmbeddedKind {
 
     fn map_code(&self, code: u8) -> GlyphId {
         self.code_to_glyph[code as usize]
+    }
+
+    fn char_code_to_unicode(&self, code: u8) -> Option<BfString> {
+        // Symbolic fonts select glyphs by code, so the encoding's names need not match the glyph.
+        if matches!(self.encoding, Encoding::BuiltIn)
+            && !self.is_non_symbolic()
+            && let Some(unicode) = self
+                .base_font
+                .glyph_name(self.map_code(code))
+                .and_then(|name| glyph_name_to_unicode(&name, self.is_zapf_dingbats))
+        {
+            return Some(unicode);
+        }
+
+        self.code_to_name(code)
+            .and_then(|name| glyph_name_to_unicode(name, self.is_zapf_dingbats))
     }
 
     fn lookup_glyph(&self, code: u8, subtables: &[CmapSubtable<'_>]) -> GlyphId {
@@ -335,93 +389,48 @@ impl EmbeddedKind {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Width {
-    Value(f32),
-    Missing,
-}
-
-pub(crate) fn read_widths(dict: &Dict<'_>, descriptor: &Dict<'_>) -> Option<(Vec<Width>, f32)> {
-    let mut widths = Vec::new();
-
-    let first_char = dict.get::<usize>(FIRST_CHAR);
-    let last_char = dict.get::<usize>(LAST_CHAR);
-    let widths_arr = dict.get::<Array<'_>>(WIDTHS);
-    let missing_width = descriptor.get::<f32>(MISSING_WIDTH).unwrap_or(0.0);
-
-    if let (Some(fc), Some(lc), Some(w)) = (first_char, last_char, widths_arr) {
-        let iter = w.iter::<f32>().take(lc.checked_sub(fc)?.checked_add(1)?);
-
-        for _ in 0..fc {
-            widths.push(Width::Missing);
-        }
-
-        for w in iter {
-            widths.push(Width::Value(w));
-        }
-
-        while widths.len() <= (u8::MAX as usize) + 1 {
-            widths.push(Width::Missing);
-        }
-    }
-
-    Some((widths, missing_width))
-}
-
-pub(crate) fn read_encoding(dict: &Dict<'_>) -> (Encoding, FxHashMap<u8, String>) {
-    fn get_encoding_base(dict: &Dict<'_>, name: Name<'_>) -> Encoding {
-        match dict.get::<Name<'_>>(name.as_ref()) {
-            Some(n) => match n.deref() {
-                WIN_ANSI_ENCODING => Encoding::WinAnsi,
-                MAC_ROMAN_ENCODING => Encoding::MacRoman,
-                MAC_EXPERT_ENCODING => Encoding::MacExpert,
-                STANDARD_ENCODING => Encoding::Standard,
-                _ => Encoding::BuiltIn,
-            },
-            None => Encoding::BuiltIn,
-        }
-    }
-
-    let mut map = FxHashMap::default();
-
-    if let Some(encoding_dict) = dict.get::<Dict<'_>>(ENCODING) {
-        if let Some(differences) = encoding_dict.get::<Array<'_>>(DIFFERENCES) {
-            let entries = differences.iter::<Object<'_>>();
-
-            let mut code = 0_i64;
-
-            for obj in entries {
-                match obj {
-                    Object::Number(num) => {
-                        code = num.as_i64();
-                    }
-                    Object::Name(name) => {
-                        if let Ok(code) = code.try_into() {
-                            map.insert(code, name.as_str().to_string());
-                        }
-                        code += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        (
-            get_encoding_base(&encoding_dict, Name::new_unescaped(BASE_ENCODING)),
-            map,
-        )
-    } else {
-        (
-            get_encoding_base(dict, Name::new_unescaped(ENCODING)),
-            FxHashMap::default(),
-        )
-    }
-}
-
 fn glyph_num_string(s: &str) -> Option<u32> {
     if !s.starts_with('g') || s.len() < 2 {
         return None;
     }
 
     s[1..].parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Width, read_widths};
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::Dict;
+
+    fn widths(font: &str) -> Vec<Width> {
+        let pdf_bytes = format!(
+            "%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] /Font << {font} >> >> endobj\n\
+trailer << /Root 1 0 R >>\n%%EOF"
+        );
+        let pdf = Pdf::new(pdf_bytes.into_bytes()).unwrap();
+        let dict = pdf.pages()[0].raw().get::<Dict<'_>>(b"Font").unwrap();
+
+        read_widths(&dict, &dict).unwrap().0
+    }
+
+    #[test]
+    fn widths_are_indexed_by_code() {
+        let widths = widths("/FirstChar 254 /LastChar 256 /Widths [100 200 300]");
+
+        assert_eq!(widths.len(), 256);
+        assert!(matches!(widths[253], Width::Missing));
+        assert!(matches!(widths[254], Width::Value(100.0)));
+        assert!(matches!(widths[255], Width::Value(200.0)));
+    }
+
+    #[test]
+    fn widths_with_huge_first_char() {
+        let widths = widths("/FirstChar 4000000000 /LastChar 4000000000 /Widths [100]");
+
+        assert!(widths.iter().all(|w| matches!(w, Width::Missing)));
+    }
 }
